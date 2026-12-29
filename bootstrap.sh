@@ -87,7 +87,7 @@ check_secrets() {
     local secrets_env="$dotfiles_source/secrets.env"
 
     # Check if any secrets are set
-    if [[ -z "${WAKATIME_API_KEY:-}" ]] && [[ -z "${OPENCODE_BEDROCK_API_KEY:-}" ]]; then
+    if [[ -z "${AGENT_TIMEKEEPER_TOKEN:-}" ]] && [[ -z "${OPENCODE_BEDROCK_API_KEY:-}" ]]; then
         warn "No secrets found in environment!"
         echo ""
         echo "To configure secrets:"
@@ -656,14 +656,33 @@ setup_opencode() {
     fi
 }
 
-setup_wakatime() {
-    if [[ -n "${WAKATIME_API_KEY:-}" ]]; then
-        info "Configuring WakaTime..."
-        printf "[settings]\napi_key = %s\n" "$WAKATIME_API_KEY" > ~/.wakatime.cfg
-    else
-        warn "WAKATIME_API_KEY not set, skipping WakaTime config"
-        warn "Set it later in ~/.wakatime.cfg"
+# The agent-timekeeper plugin reads its token only from this file, so generate
+# it instead of tracking it. An existing file is left alone.
+setup_agent_timekeeper() {
+    local config_dir="$HOME/.config/agent-timekeeper"
+    local config_file="$config_dir/config.json"
+
+    if [[ -f "$config_file" ]]; then
+        info "agent-timekeeper already configured, skipping..."
+        return
     fi
+    if [[ -z "${AGENT_TIMEKEEPER_ENDPOINT:-}" || -z "${AGENT_TIMEKEEPER_TOKEN:-}" ]]; then
+        warn "AGENT_TIMEKEEPER_ENDPOINT or AGENT_TIMEKEEPER_TOKEN not set, skipping agent-timekeeper config"
+        return
+    fi
+
+    info "Configuring agent-timekeeper..."
+    local machine_id=""
+    if [[ -n "${AGENT_TIMEKEEPER_MACHINE_ID:-}" ]]; then
+        machine_id="$(printf ',\n  "machineId": "%s"' "$AGENT_TIMEKEEPER_MACHINE_ID")"
+    fi
+    mkdir -p "$config_dir"
+    (
+        umask 077
+        printf '{\n  "endpoint": "%s",\n  "token": "%s"%s\n}\n' \
+            "$AGENT_TIMEKEEPER_ENDPOINT" \
+            "$AGENT_TIMEKEEPER_TOKEN" "$machine_id" > "$config_file"
+    )
 }
 
 setup_opencode_secrets() {
@@ -890,7 +909,7 @@ main() {
     symlink_dotfiles
 
     # Setup secrets (run after symlinks so config files exist)
-    setup_wakatime
+    setup_agent_timekeeper
     setup_opencode_secrets
     setup_claude_secrets
 
@@ -910,10 +929,6 @@ main() {
     
     if [[ "$OS" == "macos" ]]; then
         echo "  5. Start Finch VM: finch vm start"
-    fi
-    
-    if [[ -z "${WAKATIME_API_KEY:-}" ]]; then
-        echo "  6. Set up WakaTime: edit ~/.wakatime.cfg with your API key"
     fi
 }
 

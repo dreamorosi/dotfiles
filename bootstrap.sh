@@ -66,6 +66,11 @@ install_package() {
     esac
 }
 
+# Amazon Linux 2023 uses dnf but lacks several packages Fedora has.
+is_amazon_linux() {
+    [[ -f /etc/os-release ]] && grep -q '^ID="amzn"' /etc/os-release
+}
+
 # Check if command exists
 has_command() {
     command -v "$1" &>/dev/null
@@ -82,7 +87,7 @@ check_secrets() {
     local secrets_env="$dotfiles_source/secrets.env"
 
     # Check if any secrets are set
-    if [[ -z "${WAKATIME_API_KEY:-}" ]] && [[ -z "${OPENCODE_BEDROCK_API_KEY:-}" ]]; then
+    if [[ -z "${AGENT_TIMEKEEPER_TOKEN:-}" ]] && [[ -z "${OPENCODE_BEDROCK_API_KEY:-}" ]]; then
         warn "No secrets found in environment!"
         echo ""
         echo "To configure secrets:"
@@ -180,6 +185,16 @@ setup_base_packages() {
     for dep in curl git unzip; do
         has_command "$dep" || missing+=("$dep")
     done
+    # Minimal Amazon Linux images also lack these: tar for the installers
+    # below, gcc and make for Rust and tree-sitter, chsh for setup_zsh.
+    if is_amazon_linux; then
+        for dep in tar gcc make; do
+            has_command "$dep" || missing+=("$dep")
+        done
+        has_command chsh || missing+=("util-linux-user")
+        # Node.js links against libatomic.
+        rpm -q libatomic &>/dev/null || missing+=("libatomic")
+    fi
 
     if [[ ${#missing[@]} -eq 0 ]]; then
         info "Base dependencies already present, skipping..."
@@ -325,7 +340,8 @@ setup_create_cdk_app() {
     # puts on PATH for the Rust toolchain.
     CREATE_CDK_APP_NO_MODIFY_PATH=1 \
         curl --proto '=https' --tlsv1.2 -LsSf \
-        https://github.com/dreamorosi/create-cdk-app-cli/releases/latest/download/create-cdk-app-installer.sh | sh
+        https://github.com/dreamorosi/create-cdk-app-cli/releases/latest/download/create-cdk-app-installer.sh | sh \
+        || warn "create-cdk-app install failed (expected on Amazon Linux 2023, whose glibc is too old), continuing"
 }
 
 # Install herdr on every platform.
@@ -382,6 +398,22 @@ setup_herdr() {
     fi
 }
 
+# Neovim is not packaged for Amazon Linux 2023, so use the upstream build.
+install_neovim_tarball() {
+    local arch
+    case "$(uname -m)" in
+        x86_64)        arch="x86_64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *)             warn "No neovim build for $(uname -m), skipping"; return ;;
+    esac
+
+    local dest="$HOME/.local/share/nvim-dist"
+    mkdir -p "$dest" "$HOME/.local/bin"
+    curl -fsSL "https://github.com/neovim/neovim/releases/latest/download/nvim-linux-$arch.tar.gz" \
+        | tar -xz -C "$dest" --strip-components=1
+    ln -sf "$dest/bin/nvim" "$HOME/.local/bin/nvim"
+}
+
 setup_neovim() {
     if ! has_command nvim; then
         info "Installing neovim..."
@@ -395,7 +427,13 @@ setup_neovim() {
                 fi
                 sudo apt-get install -y neovim
                 ;;
-            dnf)    sudo dnf install -y neovim ;;
+            dnf)
+                if is_amazon_linux; then
+                    install_neovim_tarball
+                else
+                    sudo dnf install -y neovim
+                fi
+                ;;
             yum)
                 # Amazon Linux - install from EPEL or download AppImage
                 if ! yum list installed epel-release &>/dev/null; then
@@ -428,7 +466,12 @@ setup_gh() {
                 sudo apt-get update
                 sudo apt-get install -y gh
                 ;;
-            dnf)    sudo dnf install -y gh ;;
+            dnf)
+                if is_amazon_linux; then
+                    sudo curl -fsSL https://cli.github.com/packages/rpm/gh-cli.repo -o /etc/yum.repos.d/gh-cli.repo
+                fi
+                sudo dnf install -y gh
+                ;;
             yum)
                 # Amazon Linux
                 sudo yum install -y yum-utils || true
@@ -442,7 +485,48 @@ setup_gh() {
     fi
 }
 
+# get.docker.com does not support Amazon Linux and the distribution package has
+# no rootless tooling, so install Docker's static rootless build. dnf does not
+# update it: to upgrade, stop the docker user service, delete
+# ~/.local/bin/dockerd and run bootstrap again.
+install_docker_rootless_static() {
+    local bin="$HOME/.local/bin"
+    local plugins="$HOME/.docker/cli-plugins"
+    local buildx_arch compose_arch buildx_tag
+    case "$(uname -m)" in
+        x86_64)        buildx_arch="amd64"; compose_arch="x86_64" ;;
+        aarch64|arm64) buildx_arch="arm64"; compose_arch="aarch64" ;;
+        *)             warn "No rootless Docker build for $(uname -m), skipping"; return ;;
+    esac
+
+    info "Installing Docker in rootless mode (static build)..."
+    sudo dnf install -y shadow-utils iptables-nft
+    # An unprivileged daemon cannot load kernel modules itself.
+    echo nf_tables | sudo tee /etc/modules-load.d/docker-rootless.conf >/dev/null
+    sudo modprobe nf_tables
+
+    mkdir -p "$bin" "$plugins"
+    curl -fsSL https://get.docker.com/rootless | DOCKER_BIN="$bin" sh
+
+    # The static build has no CLI plugins, and docker build needs buildx.
+    buildx_tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/docker/buildx/releases/latest)"
+    buildx_tag="${buildx_tag##*/}"
+    curl -fsSL -o "$plugins/docker-buildx" \
+        "https://github.com/docker/buildx/releases/download/$buildx_tag/buildx-$buildx_tag.linux-$buildx_arch"
+    curl -fsSL -o "$plugins/docker-compose" \
+        "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$compose_arch"
+    chmod +x "$plugins/docker-buildx" "$plugins/docker-compose"
+
+    systemctl --user enable --now docker
+    # Keep the daemon running without a login session.
+    sudo loginctl enable-linger "$(id -un)"
+}
+
 setup_container_runtime() {
+    # This script runs under bash, which never reads .zshrc, so ~/.local/bin
+    # may not be on PATH yet even when docker is already installed there.
+    [ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"
+
     if [[ "$OS" == "macos" ]]; then
         # Install Finch on macOS
         if ! has_command finch; then
@@ -455,7 +539,9 @@ setup_container_runtime() {
         fi
     else
         # Install Docker in rootless mode on Linux
-        if ! has_command docker; then
+        if ! has_command dockerd && is_amazon_linux; then
+            install_docker_rootless_static
+        elif ! has_command docker; then
             info "Installing Docker in rootless mode..."
             
             # Install dependencies
@@ -570,14 +656,33 @@ setup_opencode() {
     fi
 }
 
-setup_wakatime() {
-    if [[ -n "${WAKATIME_API_KEY:-}" ]]; then
-        info "Configuring WakaTime..."
-        printf "[settings]\napi_key = %s\n" "$WAKATIME_API_KEY" > ~/.wakatime.cfg
-    else
-        warn "WAKATIME_API_KEY not set, skipping WakaTime config"
-        warn "Set it later in ~/.wakatime.cfg"
+# The agent-timekeeper plugin reads its token only from this file, so generate
+# it instead of tracking it. An existing file is left alone.
+setup_agent_timekeeper() {
+    local config_dir="$HOME/.config/agent-timekeeper"
+    local config_file="$config_dir/config.json"
+
+    if [[ -f "$config_file" ]]; then
+        info "agent-timekeeper already configured, skipping..."
+        return
     fi
+    if [[ -z "${AGENT_TIMEKEEPER_ENDPOINT:-}" || -z "${AGENT_TIMEKEEPER_TOKEN:-}" ]]; then
+        warn "AGENT_TIMEKEEPER_ENDPOINT or AGENT_TIMEKEEPER_TOKEN not set, skipping agent-timekeeper config"
+        return
+    fi
+
+    info "Configuring agent-timekeeper..."
+    local machine_id=""
+    if [[ -n "${AGENT_TIMEKEEPER_MACHINE_ID:-}" ]]; then
+        machine_id="$(printf ',\n  "machineId": "%s"' "$AGENT_TIMEKEEPER_MACHINE_ID")"
+    fi
+    mkdir -p "$config_dir"
+    (
+        umask 077
+        printf '{\n  "endpoint": "%s",\n  "token": "%s"%s\n}\n' \
+            "$AGENT_TIMEKEEPER_ENDPOINT" \
+            "$AGENT_TIMEKEEPER_TOKEN" "$machine_id" > "$config_file"
+    )
 }
 
 setup_opencode_secrets() {
@@ -661,6 +766,13 @@ setup_ssh_include() {
 
     mkdir -p "$HOME/.ssh"
     chmod 700 "$HOME/.ssh"
+
+    # ssh rejects group-writable config files, which is how git checks them
+    # out under a umask of 002 (the Amazon Linux default).
+    local fragment
+    for fragment in "$HOME"/.ssh/config.d/*.conf; do
+        [[ -f "$fragment" ]] && chmod go-w "$fragment"
+    done
 
     if [[ ! -f "$ssh_config" ]]; then
         info "Creating $ssh_config with dotfiles Include..."
@@ -797,7 +909,7 @@ main() {
     symlink_dotfiles
 
     # Setup secrets (run after symlinks so config files exist)
-    setup_wakatime
+    setup_agent_timekeeper
     setup_opencode_secrets
     setup_claude_secrets
 
@@ -817,10 +929,6 @@ main() {
     
     if [[ "$OS" == "macos" ]]; then
         echo "  5. Start Finch VM: finch vm start"
-    fi
-    
-    if [[ -z "${WAKATIME_API_KEY:-}" ]]; then
-        echo "  6. Set up WakaTime: edit ~/.wakatime.cfg with your API key"
     fi
 }
 

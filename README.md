@@ -42,11 +42,15 @@ The following secrets can be configured in `secrets.env`:
 
 | Variable | Description |
 |----------|-------------|
-| `WAKATIME_API_KEY` | [WakaTime](https://wakatime.com/settings/api-key) API key |
+| `AGENT_TIMEKEEPER_ENDPOINT` | Where the [agent-timekeeper](https://www.npmjs.com/package/@dreamorosi/agent-timekeeper-opencode) plugin sends its data |
+| `AGENT_TIMEKEEPER_TOKEN` | agent-timekeeper token, shared by every machine |
+| `AGENT_TIMEKEEPER_MACHINE_ID` | Name for this machine in agent-timekeeper (optional) |
 | `OPENCODE_BEDROCK_API_KEY` | AWS Bedrock API key (used by both OpenCode and Claude Code) |
 
 If you skip secrets during bootstrap, you can configure them later:
-- WakaTime: Edit `~/.wakatime.cfg`
+- agent-timekeeper: set the variables above and run `bootstrap.sh` again. It
+  writes `~/.config/agent-timekeeper/config.json`, which is not tracked, and never
+  overwrites an existing one
 - OpenCode: Edit `~/.config/opencode/opencode.json` (`provider.amazon-bedrock.options.apiKey`)
 - Claude Code: Edit `~/.claude/settings.json` (`env.AWS_BEARER_TOKEN_BEDROCK`)
 
@@ -126,6 +130,19 @@ machine- or corporate-managed config (e.g. Amazon WSSH writes into
 if it is missing (it never overwrites an existing `~/.ssh/config`). The
 `Include` is placed first so dotfile hosts win SSH's first-match resolution.
 
+## Per-machine Git settings
+
+`.gitconfig` includes `~/.gitconfig.local` (NOT tracked) last, so its values win.
+For example, a remote machine can sign with its own key:
+
+```ini
+[user]
+	signingkey = ~/.ssh/github-devbox
+```
+
+Add the key's public half to `.ssh/allowed_signers` so signatures verify locally,
+and point `Host github.com` at it in `~/.ssh/config.d/99-local.conf`.
+
 ## Supported Platforms
 
 | OS | Package Manager |
@@ -133,5 +150,5 @@ if it is missing (it never overwrites an existing `~/.ssh/config`). The
 | macOS | Homebrew |
 | Ubuntu/Debian | apt |
 | Fedora | dnf |
-| Amazon Linux | yum |
+| Amazon Linux 2023 | dnf |
 | Arch | pacman |

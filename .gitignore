@@ -21,3 +21,6 @@ secrets.env
 # backups are runtime/machine-local.
 .config/herdr/*
 !.config/herdr/config.toml
+
+# agent-timekeeper: bootstrap.sh generates this with a token in it.
+.config/agent-timekeeper/

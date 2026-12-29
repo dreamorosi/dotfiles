@@ -485,7 +485,48 @@ setup_gh() {
     fi
 }
 
+# get.docker.com does not support Amazon Linux and the distribution package has
+# no rootless tooling, so install Docker's static rootless build. dnf does not
+# update it: to upgrade, stop the docker user service, delete
+# ~/.local/bin/dockerd and run bootstrap again.
+install_docker_rootless_static() {
+    local bin="$HOME/.local/bin"
+    local plugins="$HOME/.docker/cli-plugins"
+    local buildx_arch compose_arch buildx_tag
+    case "$(uname -m)" in
+        x86_64)        buildx_arch="amd64"; compose_arch="x86_64" ;;
+        aarch64|arm64) buildx_arch="arm64"; compose_arch="aarch64" ;;
+        *)             warn "No rootless Docker build for $(uname -m), skipping"; return ;;
+    esac
+
+    info "Installing Docker in rootless mode (static build)..."
+    sudo dnf install -y shadow-utils iptables-nft
+    # An unprivileged daemon cannot load kernel modules itself.
+    echo nf_tables | sudo tee /etc/modules-load.d/docker-rootless.conf >/dev/null
+    sudo modprobe nf_tables
+
+    mkdir -p "$bin" "$plugins"
+    curl -fsSL https://get.docker.com/rootless | DOCKER_BIN="$bin" sh
+
+    # The static build has no CLI plugins, and docker build needs buildx.
+    buildx_tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/docker/buildx/releases/latest)"
+    buildx_tag="${buildx_tag##*/}"
+    curl -fsSL -o "$plugins/docker-buildx" \
+        "https://github.com/docker/buildx/releases/download/$buildx_tag/buildx-$buildx_tag.linux-$buildx_arch"
+    curl -fsSL -o "$plugins/docker-compose" \
+        "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$compose_arch"
+    chmod +x "$plugins/docker-buildx" "$plugins/docker-compose"
+
+    systemctl --user enable --now docker
+    # Keep the daemon running without a login session.
+    sudo loginctl enable-linger "$(id -un)"
+}
+
 setup_container_runtime() {
+    # This script runs under bash, which never reads .zshrc, so ~/.local/bin
+    # may not be on PATH yet even when docker is already installed there.
+    [ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH"
+
     if [[ "$OS" == "macos" ]]; then
         # Install Finch on macOS
         if ! has_command finch; then
@@ -498,14 +539,8 @@ setup_container_runtime() {
         fi
     else
         # Install Docker in rootless mode on Linux
-        if ! has_command docker && is_amazon_linux; then
-            # get.docker.com does not support Amazon Linux, and its own
-            # package has no rootless tooling.
-            info "Installing Docker from the Amazon Linux repository..."
-            sudo dnf install -y docker
-            sudo systemctl enable --now docker
-            sudo usermod -aG docker "$(id -un)"
-            warn "Log out and back in to use docker without sudo"
+        if ! has_command dockerd && is_amazon_linux; then
+            install_docker_rootless_static
         elif ! has_command docker; then
             info "Installing Docker in rootless mode..."
             

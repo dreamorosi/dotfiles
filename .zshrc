@@ -47,6 +47,11 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   export CDK_DOCKER=finch
 fi
 
+# Rootless Docker: some tools ignore the docker context and need DOCKER_HOST
+if [[ -z "$DOCKER_HOST" && -S "$XDG_RUNTIME_DIR/docker.sock" ]]; then
+  export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
+fi
+
 # fnm (Node version manager)
 case "$(whoami)" in
   andre|aamorosi)

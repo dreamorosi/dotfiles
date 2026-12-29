@@ -647,10 +647,31 @@ setup_rust() {
     rustup default stable || warn "rustup default stable failed (continuing)"
 }
 
+# Neovim compiles its parsers with the tree-sitter CLI. The prebuilt CLI that
+# Mason installs needs a newer glibc than Amazon Linux 2023 has, and LazyVim
+# skips it when tree-sitter is already on PATH.
+setup_tree_sitter() {
+    if ! is_amazon_linux; then
+        return
+    fi
+    if [[ -x "$HOME/.cargo/bin/tree-sitter" ]]; then
+        info "tree-sitter already installed, skipping..."
+        return
+    fi
+    if ! has_command cargo; then
+        warn "cargo not found, skipping tree-sitter"
+        return
+    fi
+    info "Building tree-sitter from source..."
+    cargo install --locked tree-sitter-cli || warn "tree-sitter build failed (continuing)"
+}
+
 setup_opencode() {
     if ! has_command opencode; then
         info "Installing OpenCode..."
-        curl -fsSL https://opencode.ai/install | bash
+        # .zshrc already adds OpenCode to PATH, and it is a symlink into this
+        # repo, so keep the installer from editing it.
+        curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path
     else
         info "OpenCode already installed, skipping..."
     fi
@@ -871,6 +892,24 @@ symlink_dotfiles() {
     done < <(find "$dotfiles_source" -type f -not -path "*/.git/*")
 }
 
+# Remove links to files that have since been deleted from this repo. Links that
+# point anywhere else are left alone.
+prune_dangling_symlinks() {
+    local dotfiles_source dir target_dir link
+    dotfiles_source="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+
+    while IFS= read -r dir; do
+        target_dir="$HOME${dir#"$dotfiles_source"}"
+        [[ -d "$target_dir" ]] || continue
+        while IFS= read -r link; do
+            if [[ ! -e "$link" && "$(readlink "$link")" == "$dotfiles_source/"* ]]; then
+                info "Removing dangling link: ${link#"$HOME"/}"
+                rm "$link"
+            fi
+        done < <(find "$target_dir" -maxdepth 1 -type l)
+    done < <(find "$dotfiles_source" -type d -not -path "*/.git" -not -path "*/.git/*")
+}
+
 # =============================================================================
 # Main
 # =============================================================================
@@ -904,9 +943,11 @@ main() {
     # Install the stable Rust toolchain (after brew bundle so macOS rustup
     # is present)
     setup_rust
+    setup_tree_sitter
 
     # Symlink dotfiles
     symlink_dotfiles
+    prune_dangling_symlinks
 
     # Setup secrets (run after symlinks so config files exist)
     setup_agent_timekeeper

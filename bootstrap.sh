@@ -66,6 +66,11 @@ install_package() {
     esac
 }
 
+# Amazon Linux 2023 uses dnf but lacks several packages Fedora has.
+is_amazon_linux() {
+    [[ -f /etc/os-release ]] && grep -q '^ID="amzn"' /etc/os-release
+}
+
 # Check if command exists
 has_command() {
     command -v "$1" &>/dev/null
@@ -180,6 +185,16 @@ setup_base_packages() {
     for dep in curl git unzip; do
         has_command "$dep" || missing+=("$dep")
     done
+    # Minimal Amazon Linux images also lack these: tar for the installers
+    # below, gcc and make for Rust and tree-sitter, chsh for setup_zsh.
+    if is_amazon_linux; then
+        for dep in tar gcc make; do
+            has_command "$dep" || missing+=("$dep")
+        done
+        has_command chsh || missing+=("util-linux-user")
+        # Node.js links against libatomic.
+        rpm -q libatomic &>/dev/null || missing+=("libatomic")
+    fi
 
     if [[ ${#missing[@]} -eq 0 ]]; then
         info "Base dependencies already present, skipping..."
@@ -325,7 +340,8 @@ setup_create_cdk_app() {
     # puts on PATH for the Rust toolchain.
     CREATE_CDK_APP_NO_MODIFY_PATH=1 \
         curl --proto '=https' --tlsv1.2 -LsSf \
-        https://github.com/dreamorosi/create-cdk-app-cli/releases/latest/download/create-cdk-app-installer.sh | sh
+        https://github.com/dreamorosi/create-cdk-app-cli/releases/latest/download/create-cdk-app-installer.sh | sh \
+        || warn "create-cdk-app install failed (expected on Amazon Linux 2023, whose glibc is too old), continuing"
 }
 
 # Install herdr on every platform.
@@ -382,6 +398,22 @@ setup_herdr() {
     fi
 }
 
+# Neovim is not packaged for Amazon Linux 2023, so use the upstream build.
+install_neovim_tarball() {
+    local arch
+    case "$(uname -m)" in
+        x86_64)        arch="x86_64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *)             warn "No neovim build for $(uname -m), skipping"; return ;;
+    esac
+
+    local dest="$HOME/.local/share/nvim-dist"
+    mkdir -p "$dest" "$HOME/.local/bin"
+    curl -fsSL "https://github.com/neovim/neovim/releases/latest/download/nvim-linux-$arch.tar.gz" \
+        | tar -xz -C "$dest" --strip-components=1
+    ln -sf "$dest/bin/nvim" "$HOME/.local/bin/nvim"
+}
+
 setup_neovim() {
     if ! has_command nvim; then
         info "Installing neovim..."
@@ -395,7 +427,13 @@ setup_neovim() {
                 fi
                 sudo apt-get install -y neovim
                 ;;
-            dnf)    sudo dnf install -y neovim ;;
+            dnf)
+                if is_amazon_linux; then
+                    install_neovim_tarball
+                else
+                    sudo dnf install -y neovim
+                fi
+                ;;
             yum)
                 # Amazon Linux - install from EPEL or download AppImage
                 if ! yum list installed epel-release &>/dev/null; then
@@ -428,7 +466,12 @@ setup_gh() {
                 sudo apt-get update
                 sudo apt-get install -y gh
                 ;;
-            dnf)    sudo dnf install -y gh ;;
+            dnf)
+                if is_amazon_linux; then
+                    sudo curl -fsSL https://cli.github.com/packages/rpm/gh-cli.repo -o /etc/yum.repos.d/gh-cli.repo
+                fi
+                sudo dnf install -y gh
+                ;;
             yum)
                 # Amazon Linux
                 sudo yum install -y yum-utils || true
@@ -455,7 +498,15 @@ setup_container_runtime() {
         fi
     else
         # Install Docker in rootless mode on Linux
-        if ! has_command docker; then
+        if ! has_command docker && is_amazon_linux; then
+            # get.docker.com does not support Amazon Linux, and its own
+            # package has no rootless tooling.
+            info "Installing Docker from the Amazon Linux repository..."
+            sudo dnf install -y docker
+            sudo systemctl enable --now docker
+            sudo usermod -aG docker "$(id -un)"
+            warn "Log out and back in to use docker without sudo"
+        elif ! has_command docker; then
             info "Installing Docker in rootless mode..."
             
             # Install dependencies
@@ -661,6 +712,13 @@ setup_ssh_include() {
 
     mkdir -p "$HOME/.ssh"
     chmod 700 "$HOME/.ssh"
+
+    # ssh rejects group-writable config files, which is how git checks them
+    # out under a umask of 002 (the Amazon Linux default).
+    local fragment
+    for fragment in "$HOME"/.ssh/config.d/*.conf; do
+        [[ -f "$fragment" ]] && chmod go-w "$fragment"
+    done
 
     if [[ ! -f "$ssh_config" ]]; then
         info "Creating $ssh_config with dotfiles Include..."

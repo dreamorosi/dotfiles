@@ -133,5 +133,5 @@ if it is missing (it never overwrites an existing `~/.ssh/config`). The
 | macOS | Homebrew |
 | Ubuntu/Debian | apt |
 | Fedora | dnf |
-| Amazon Linux | yum |
+| Amazon Linux 2023 | dnf |
 | Arch | pacman |

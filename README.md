@@ -126,6 +126,19 @@ machine- or corporate-managed config (e.g. Amazon WSSH writes into
 if it is missing (it never overwrites an existing `~/.ssh/config`). The
 `Include` is placed first so dotfile hosts win SSH's first-match resolution.
 
+## Per-machine Git settings
+
+`.gitconfig` includes `~/.gitconfig.local` (NOT tracked) last, so its values win.
+For example, a remote machine can sign with its own key:
+
+```ini
+[user]
+	signingkey = ~/.ssh/github-devbox
+```
+
+Add the key's public half to `.ssh/allowed_signers` so signatures verify locally,
+and point `Host github.com` at it in `~/.ssh/config.d/99-local.conf`.
+
 ## Supported Platforms
 
 | OS | Package Manager |
